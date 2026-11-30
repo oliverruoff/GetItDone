@@ -4,11 +4,12 @@ import codecs
 import json
 import os
 import queue
+import shlex
 import threading
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import (
@@ -18,6 +19,27 @@ from PySide6.QtWebEngineCore import (
     QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import QWidget
+
+
+def dropped_paths(mime):
+    """Format local URLs as absolute path references, never terminal controls."""
+    paths = []
+    for url in mime.urls():
+        if not url.isLocalFile():
+            return ""
+        path = url.toLocalFile()
+        if not path or any(ord(char) < 32 or ord(char) == 127 for char in path):
+            return ""
+        path = os.path.abspath(path)
+        if os.name == "nt":
+            # Quotes keep whitespace and shell metacharacters inside the reference.
+            if '"' in path:
+                return ""
+            paths.append('"' + path + '"')
+        else:
+            paths.append(shlex.quote(path))
+    return " ".join(paths) + " " if paths else ""
 
 
 class Activity:
@@ -118,6 +140,11 @@ class Terminal(QWebEngineView):
         from PySide6.QtWidgets import QApplication
 
         application = QApplication.instance()
+        self.setAcceptDrops(True)
+        # Chromium receives drops on its internal render widget, not necessarily
+        # this view. Scope the filter to this terminal and its descendants so it
+        # also survives render-widget replacement and terminal reparenting.
+        application.installEventFilter(self)
         if not hasattr(application, "_terminal_profile"):
             application._terminal_profile = QWebEngineProfile(application)
             application._terminal_interceptor = LocalRequests(application._terminal_profile)
@@ -156,6 +183,24 @@ class Terminal(QWebEngineView):
         self.page().setBackgroundColor(QColor(theme["background"]))
         if self.ready_state:
             self.page().runJavaScript("window.setTerminalTheme(" + json.dumps(theme) + ")")
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop):
+            if isinstance(watched, QWidget) and (watched is self or self.isAncestorOf(watched)):
+                text = dropped_paths(event.mimeData())
+                if text and self.ready_state and not self.disposed and self.running:
+                    event.setDropAction(Qt.CopyAction)
+                    event.accept()
+                    if event.type() == QEvent.Drop:
+                        self.setFocus()
+                        # Use xterm's paste handling, including bracketed paste
+                        # when requested by the agent. Never append Enter.
+                        self.page().runJavaScript("window.pasteTerminalText(" + json.dumps(text) + ")")
+                else:
+                    event.ignore()
+                # Never let Chromium navigate to or open a dropped file/URL.
+                return True
+        return super().eventFilter(watched, event)
 
     @Slot()
     def ready(self):

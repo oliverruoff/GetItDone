@@ -1,5 +1,13 @@
 # Prüfstand – 26.10.2026
 
+## Terminal-Datei-Drag-&-Drop · 30.11.2026 · Windows
+
+Dateien und Ordner lassen sich als absolute, quotierte Pfade in laufende eingebettete Terminals einfügen. Mehrfachauswahl ist unterstützt; die Eingabe wird nicht automatisch mit Enter abgeschickt. Qt-Drop-Events werden auch auf Chromiums internem Render-Widget abgefangen, ohne Datei-Navigation auszulösen. Die Einfügung nutzt xterms Paste-Verarbeitung einschließlich des vom Agent aktivierten Bracketed-Paste-Modus. Remote-URLs, Steuerzeichen und Drops auf beendete Terminals werden abgewiesen. Dateien werden weder gelesen noch kopiert.
+
+**Geprüft:** elf neue Tests bestanden, darunter native Qt-Drag-/Move-/Drop-Events auf View und Render-Widget, Leerzeichen/Unicode, mehrere Pfade, erneute Drops nach Reparenting, Bracketed Paste und Fokus. Ein echter Windows-PTY-Probeprozess erhält den Pfad und verarbeitet die Zeile erst nach explizitem Enter. Erweiterter Lauf mit Agents-, Canvas- und Windows-Feedback-Tests: **69 bestanden, ein bereits oben dokumentierter Skill-Discovery-Fehler** (`test_opencode_shared_flat_configured_and_linked_skills`, lokale geerbte Skills). Ruff für die geänderten Python-Dateien und `git diff --check` erfolgreich. Qt meldet veraltete Test-Event-Konstruktoren; ein bestehender Agents-Test meldet einen bereits gelöschten Signal-Absender beim Reader-Thread-Ende.
+
+**Prüfgrenzen:** Drops sind automatisiert als native Qt-Events geprüft, nicht durch manuelles Ziehen aus Explorer. Kein echter Agent-Prompt versendet, kein neuer EXE-Build und kein macOS-Lauf durchgeführt.
+
 ## Screenshot-Feedback · 06.11.2026 · Windows 11 / Python 3.12.10
 
 Alle sieben Punkte umgesetzt: native Notifications trotz Windows-`get_Setting`-Fehler `0x80070490`; erledigte Todos bleiben bis zum expliziten Cleanup durchgestrichen sichtbar; direkter Lösch-Button rechts; neue Punkte standardmäßig eingeklappt; Plus-Zeile erst beim Aufklappen sichtbar und vollständig anklickbar; begrenzte Wiederholungen bei Windows-Dateisperren; zwei unterschiedliche Clipboard-Icons für Titel allein bzw. Punkt samt allen Unterpunkten.

@@ -17,6 +17,10 @@ new QWebChannel(qt.webChannelTransport, channel => {
   const bridge = channel.objects.bridge;
   bridge.output_ready.connect(text => terminal.write(text));
   terminal.onData(text => bridge.input(text));
+  window.pasteTerminalText = text => {
+    terminal.paste(text);
+    terminal.focus();
+  };
   terminal.onResize(size => bridge.resize_terminal(size.cols,size.rows));
   let frame;
   const resize = () => {

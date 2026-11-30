@@ -57,6 +57,12 @@ This applies only to your user account and requires no administrator privileges.
 
 ## Agents
 
+Drag files or folders from Explorer/Finder into any running integrated terminal
+to insert their absolute paths at the input cursor. Multiple paths are separated
+by spaces and quoted where needed; nothing is sent automatically with Enter.
+This also works in popped-out terminals and Canvas agent terminals. Files are
+referenced by path, not uploaded or copied into GetItDone.
+
 In **Agents**, click **+ Session** to start or link an agent session
 without a todo. Choose the agent and working directory as usual. These sessions
 stay pinned on the left, including after closing a terminal or restarting GetItDone.
