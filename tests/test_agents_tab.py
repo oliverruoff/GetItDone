@@ -2,8 +2,18 @@ import sys
 from string import Template
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QToolButton
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QToolButton,
+    QWidget,
+)
 
 from app.executions import execution_records
 from app.models import now_iso, uid
@@ -51,6 +61,180 @@ def open_agents(window, qtbot):
     window.workspace.setCurrentIndex(page["index"])
     qtbot.waitUntil(lambda: page["widget"] is not None)
     return page["widget"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_resume_missing_opencode_id_selects_original_chat_or_cancels(window, qtbot, monkeypatch, cancel):
+    _, session = attach(window, "Original work")
+    session["native_session_id"] = None
+    monkeypatch.setattr(window, "discover_session_ids", lambda: None)
+    monkeypatch.setattr("app.agents.base.executable_path", lambda _: "opencode")
+    monkeypatch.setattr("app.ui.window.opencode_sessions", lambda workdir: [
+        dict(id="ses_original", title="Original chat", time={"created": 1796195497212})
+    ])
+    commands = []
+    monkeypatch.setattr(window, "launch", lambda saved, command: commands.append(command) or False)
+
+    def execute(dialog):
+        def interact():
+            chats = dialog.findChild(QComboBox)
+            qtbot.waitUntil(lambda: chats.isEnabled(), timeout=3000)
+            buttons = dialog.findChild(QDialogButtonBox)
+            save = buttons.button(QDialogButtonBox.Save)
+            assert save.text() == "Save and resume"
+            qtbot.mouseClick(save, Qt.LeftButton)
+            assert dialog.isVisible()
+            assert session["native_session_id"] is None
+            assert any("Cannot resume without" in label.text() for label in dialog.findChildren(QLabel))
+            assert not commands
+            chats.setCurrentIndex(1)
+            qtbot.mouseClick(buttons.button(QDialogButtonBox.Cancel) if cancel else save, Qt.LeftButton)
+
+        QTimer.singleShot(100, interact)
+        return QDialog.exec(dialog)
+
+    monkeypatch.setattr("app.ui.window.DismissibleDialog.exec", execute)
+    window.resume_session(session["id"])
+    assert commands == ([] if cancel else [["opencode", "--session", "ses_original"]])
+    assert session["native_session_id"] == (None if cancel else "ses_original")
+    if not cancel:
+        assert window.flush()
+        assert Store(window.store.folder).load()["sessions"][0]["native_session_id"] == "ses_original"
+
+
+def test_opencode_resume_recovers_unique_native_id_without_details_dialog(window, monkeypatch):
+    _, session = attach(window, "Recover chat")
+    session["native_session_id"] = None
+    monkeypatch.setattr("app.ui.window.native_sessions", lambda *args: {"ses_recovered"})
+    monkeypatch.setattr("app.agents.base.executable_path", lambda _: "opencode")
+    monkeypatch.setattr(window, "session_details", lambda *args, **kwargs: pytest.fail("Unexpected details dialog"))
+    commands = []
+    monkeypatch.setattr(window, "launch", lambda saved, command: commands.append(command) or False)
+    window.resume_session(session["id"])
+    assert session["native_session_id"] == "ses_recovered"
+    assert commands == [["opencode", "--session", "ses_recovered"]]
+
+
+def test_opencode_discovery_does_not_guess_between_chats(window, monkeypatch):
+    _, session = attach(window, "Ambiguous chat")
+    session["native_session_id"] = None
+    monkeypatch.setattr("app.ui.window.native_sessions", lambda *args: {"ses_first", "ses_second"})
+    window.discover_session_ids()
+    assert session["native_session_id"] is None
+
+
+class ClosingTerminal(QWidget):
+    ended = Signal(object)
+
+    def __init__(self, synchronous=False):
+        super().__init__()
+        self.running = True
+        self.synchronous = synchronous
+        self.stop_calls = 0
+        self.seen = False
+
+    def stop(self):
+        self.stop_calls += 1
+        if self.synchronous:
+            self.finish()
+
+    def finish(self):
+        self.running = False
+        self.ended.emit(0)
+
+    def mark_visible(self, visible):
+        self.seen = visible
+
+
+def add_closing_terminal(window, session, synchronous=False):
+    terminal = ClosingTerminal(synchronous)
+    window.terminals[session["id"]] = terminal
+    window.tabs.addTab(terminal, session["title"])
+    window.visibility()
+    return terminal
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_terminal_x_closes_immediately_without_confirmation(window, monkeypatch, synchronous):
+    _, session = attach(window, "Close agent")
+    terminal = add_closing_terminal(window, session, synchronous)
+
+    def unexpected_confirmation(*args):
+        raise AssertionError("Individual terminals must close without confirmation")
+
+    monkeypatch.setattr("app.ui.window.confirm", unexpected_confirmation)
+    window.tabs.tabCloseRequested.emit(window.tabs.indexOf(terminal))
+    assert window.tabs.count() == 0
+    assert session["id"] not in window.terminals
+    assert window.session(session["id"]) is session
+    assert terminal.stop_requested
+    assert terminal.stop_calls == 1
+    assert not terminal.isVisible()
+    if not synchronous:
+        assert terminal in window.all_terminals()
+        terminal.finish()
+    assert not window.closing_terminals
+
+
+def test_reopened_terminal_survives_previous_terminal_exit(window):
+    _, session = attach(window, "Reopen agent")
+    old = add_closing_terminal(window, session)
+    window.close_terminal(window.tabs.indexOf(old))
+    reopened = add_closing_terminal(window, session)
+    old.finish()
+    assert window.terminals[session["id"]] is reopened
+    assert window.tabs.indexOf(reopened) >= 0
+    window.close_terminal(window.tabs.indexOf(reopened))
+    reopened.finish()
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_close_all_terminals_asks_once(window, qtbot, monkeypatch, accepted):
+    terminals = []
+    for title in ("First agent", "Second agent", "Third agent"):
+        _, session = attach(window, title)
+        terminals.append(add_closing_terminal(window, session))
+    confirmations = []
+
+    def confirm(*args):
+        confirmations.append(args)
+        return accepted
+
+    monkeypatch.setattr("app.ui.window.confirm", confirm)
+    assert window.close_all_terminals_button.toolTip() == "Close all terminals"
+    assert not window.close_all_terminals_button.icon().isNull()
+    qtbot.mouseClick(window.close_all_terminals_button, Qt.LeftButton)
+    assert len(confirmations) == 1
+    assert window.tabs.count() == (0 if accepted else 3)
+    assert all(terminal.stop_calls == int(accepted) for terminal in terminals)
+    for terminal in terminals:
+        if not accepted:
+            window.close_terminal(window.tabs.indexOf(terminal))
+        terminal.finish()
+    window.close_all_terminals()
+    window.close_terminal(-1)
+    assert len(confirmations) == 1
+    assert not window.all_terminals()
+
+
+def test_closing_real_terminal_keeps_force_stop_and_execution_tracking(window, qtbot, monkeypatch):
+    _, session = attach(window, "Agent ignores Ctrl+C")
+    command = [sys.executable, "-u", "-c",
+               "import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+               "print('CLOSE_TEST_READY', flush=True); time.sleep(60)"]
+    assert window.launch(session, command)
+    terminal = window.terminals[session["id"]]
+    outputs = []
+    terminal.output_ready.connect(outputs.append)
+    qtbot.waitUntil(lambda: "CLOSE_TEST_READY" in "".join(outputs), timeout=15000)
+    monkeypatch.setattr("app.ui.window.confirm", lambda *args: pytest.fail("Unexpected confirmation"))
+    window.close_terminal(window.tabs.indexOf(terminal))
+    assert window.tabs.count() == 0
+    assert terminal in window.closing_terminals
+    qtbot.waitUntil(lambda: terminal not in window.closing_terminals, timeout=10000)
+    assert not terminal.reader.is_alive()
+    assert not terminal.process.alive()
+    assert session["process_runs"][-1]["status"] == "stopped"
 
 
 def test_agents_empty_page_loads_lazily(window, qtbot):

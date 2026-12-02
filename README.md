@@ -368,6 +368,11 @@ The toolbar above the terminals provides these controls, from left to right:
 | **Send Ctrl+C** | Send Ctrl+C to the running process |
 | **Maximize / Restore** | Expand the terminal area or show tasks again |
 | **Pop out / Dock** | Move terminals into a separate window or dock them again |
+| **Close all terminals** | Close every tab in this panel and stop its agents, after one confirmation |
+
+Click a terminal tab’s **×** to close it immediately without confirmation. Its agent and child processes are stopped in the background. Saved session links and captured replies are kept, so you can reopen a session with **Resume** when its native session ID is available.
+
+If an older OpenCode link has no native session ID, GetItDone looks for an unambiguous chat created in the same working directory at the session's start time. Otherwise, **Resume** lets you select the original saved OpenCode chat or enter its exact ID, then **Save and resume**. An empty ID cannot resume a chat; GetItDone never substitutes the latest chat or starts a new one.
 
 Closing the separate window docks the terminals back into the main window. Use **View → Terminal panel** to show or hide the panel. Terminal history is kept only while the app is running and is not restored after a restart.
 

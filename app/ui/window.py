@@ -11,6 +11,7 @@ from PySide6.QtGui import QAction, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from app.agents import agents
 from app.agents.replies import snapshots
-from app.agents.sessions import codex_sessions, native_sessions, validate_native_id
+from app.agents.sessions import codex_sessions, native_sessions, opencode_sessions, validate_native_id
 from app.backups import BackupScheduler, backup_defaults
 from app.executions import execution_records, recover_process_runs
 from app.models import Notebook, now_iso, uid
@@ -58,6 +59,7 @@ class Window(QMainWindow):
         self.notebook = Notebook(data)
         recovered_executions = recover_process_runs(self.notebook)
         self.terminals = {}
+        self.closing_terminals = set()
         self.terminal_popout = None
         self.terminals_maximized = False
         self.status_polling = False
@@ -110,6 +112,11 @@ class Window(QMainWindow):
         terminal_header.addWidget(self.maximize_terminal_button)
         self.popout_terminal_button = icon_button("external", "Pop out", self.toggle_terminal_popout)
         terminal_header.addWidget(self.popout_terminal_button)
+        terminal_header.addSpacing(6)
+        self.close_all_terminals_button = icon_button(
+            "close-all", "Close all terminals", self.close_all_terminals,
+        )
+        terminal_header.addWidget(self.close_all_terminals_button)
         term_layout.addLayout(terminal_header)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -876,8 +883,7 @@ class Window(QMainWindow):
         if not session.get("native_session_id"):
             self.discover_session_ids()
         if not session.get("native_session_id"):
-            self.session_details(ident)
-            if not session.get("native_session_id"):
+            if not self.session_details(ident, require_resume=True):
                 return
         try:
             command = agent.command(session["native_session_id"])
@@ -887,7 +893,7 @@ class Window(QMainWindow):
         if self.launch(session, command):
             self.open_session(ident)
 
-    def session_details(self, ident):
+    def session_details(self, ident, *, require_resume=False):
         session = self.session(ident)
         if not session:
             return
@@ -903,13 +909,58 @@ class Window(QMainWindow):
         layout.addRow("Label", title)
         layout.addRow("Working directory", path)
         layout.addRow("Native session ID", native)
+        if session["agent"] == "opencode" and not session.get("native_session_id"):
+            chats = QComboBox()
+            chats.addItem("Loading saved OpenCode chats …", None)
+            chats.setEnabled(False)
+            layout.addRow("Saved OpenCode chat", chats)
+
+            def loaded(result, exc):
+                if not dialog.isVisible():
+                    return
+                chats.clear()
+                chats.addItem(
+                    "Choose the chat to resume …" if result else
+                    "History unavailable — enter the exact ID above" if exc else
+                    "No saved chats found in this working directory", None,
+                )
+                for chat in result or []:
+                    created = datetime.fromtimestamp(chat["time"]["created"] / 1000).strftime("%Y-%m-%d %H:%M")
+                    chats.addItem(f"{chat.get('title') or 'Untitled chat'} · {created} · {chat['id']}", chat["id"])
+                chats.setEnabled(bool(result))
+
+            chats.currentIndexChanged.connect(
+                lambda index: native.setText(chats.itemData(index)) if chats.itemData(index) else None
+            )
+            Job(lambda: opencode_sessions(session["workdir"]), loaded, dialog)
         hint = QLabel(
-            "Enter the exact native session ID from the agent (pi also accepts an absolute session-file path). Do not use a latest-session shortcut or a partial ID. Runtime context use is unknown."
+            ("The native session ID is missing. Choose the original chat or enter its exact ID to resume. "
+             if require_resume else "")
+            + "Enter the exact native session ID from the agent (pi also accepts an absolute session-file path). Do not use a latest-session shortcut or a partial ID. Runtime context use is unknown."
         )
         hint.setWordWrap(True)
         layout.addRow(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
+        if require_resume:
+            buttons.button(QDialogButtonBox.Save).setText("Save and resume")
+
+        def accept():
+            value = native.text().strip()
+            if require_resume and not value:
+                hint.setText("Cannot resume without a native session ID. Select the original saved chat "
+                             "or enter its exact ID above. No new chat will be started.")
+                native.setFocus()
+                return
+            if value:
+                try:
+                    self.validate_native_id(session["agent"], value)
+                except ValueError as exc:
+                    hint.setText(str(exc))
+                    native.setFocus()
+                    return
+            dialog.accept()
+
+        buttons.accepted.connect(accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
         if dialog.exec():
@@ -926,6 +977,8 @@ class Window(QMainWindow):
             session.update(title=label, native_session_id=value or None)
             self.session_changed(ident)
             self.schedule_save()
+            return True
+        return False
 
     @staticmethod
     def validate_native_id(agent, value):
@@ -968,35 +1021,61 @@ class Window(QMainWindow):
 
     def close_terminal(self, index):
         terminal = self.tabs.widget(index)
-        if terminal.running:
-            if not confirm(
-                self,
-                "Close terminal",
-                "Stop the running agent and its child processes, and close this tab?",
-            ):
-                return
-            terminal.stop_requested = True
-            terminal.stop()
-            # Keep the tab until termination is confirmed by the backend.
-            terminal.ended.connect(lambda code, t=terminal: self.remove_terminal(t))
-        else:
-            self.remove_terminal(terminal)
+        if terminal is None or terminal in self.closing_terminals:
+            return
+        terminal.stop_requested = True
+        self.closing_terminals.add(terminal)
 
-    def remove_terminal(self, terminal):
+        def finished(code):
+            if terminal in self.closing_terminals:
+                self.remove_terminal(terminal)
+
+        # Subscribe before stop(): a backend may report its exit synchronously.
+        # Keep the widget alive for its reader and force-stop timer, but remove
+        # the tab and session lookup immediately so the session can be reopened.
+        terminal.ended.connect(finished)
+        self.detach_terminal(terminal)
+        if terminal.running:
+            terminal.stop()
+        elif getattr(terminal, "reader", None) is not None and terminal.reader.is_alive():
+            # The process has exited, but the reader still needs to report it.
+            return
+        else:
+            finished(None)
+
+    def close_all_terminals(self):
+        terminals = [self.tabs.widget(index) for index in range(self.tabs.count())]
+        if not terminals or not confirm(
+            self,
+            "Close all terminals",
+            f"Close all {len(terminals)} terminal tab(s) and stop their running agents and child processes? "
+            "Saved sessions are kept and can be reopened.",
+        ):
+            return
+        for terminal in terminals:
+            self.close_terminal(self.tabs.indexOf(terminal))
+
+    def detach_terminal(self, terminal):
         index = self.tabs.indexOf(terminal)
         if index >= 0:
             self.tabs.removeTab(index)
+        terminal.hide()
+        terminal.mark_visible(False)
         ident = next((i for i, t in self.terminals.items() if t is terminal), None)
         if ident:
             del self.terminals[ident]
             session = self.session(ident)
             if session:
                 self.tasks.update_session(session)
-        terminal.close()
-        terminal.deleteLater()
         self.refresh_agents()
         self.visibility()
         self.refresh_executions()
+
+    def remove_terminal(self, terminal):
+        self.closing_terminals.discard(terminal)
+        self.detach_terminal(terminal)
+        terminal.close()
+        terminal.deleteLater()
 
     def select_session(self, ident):
         self.selected_session = ident
@@ -1200,7 +1279,7 @@ class Window(QMainWindow):
         pending = [
             dict(session)
             for session in self.notebook.data["sessions"]
-            if not session.get("native_session_id") and session["agent"] in ("codex", "claude", "pi")
+            if not session.get("native_session_id") and session["agent"] in ("opencode", "codex", "claude", "pi")
         ]
         if not pending or (background and getattr(self, "discovering_ids", False)):
             return
@@ -1215,7 +1294,8 @@ class Window(QMainWindow):
                     candidates = native_sessions(
                         session["agent"], session["workdir"], session["created_at"]
                     )
-                except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError):
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError,
+                        subprocess.SubprocessError):
                     # Native histories are optional local resources, never notebook dependencies.
                     candidates = set()
                 result[session["id"]] = candidates - baselines[session["id"]]
@@ -1456,6 +1536,7 @@ class Window(QMainWindow):
             terminal.close()
             terminal.deleteLater()
         self.terminals.clear()
+        self.closing_terminals.clear()
         for name in ("canvas", "knowledge"):
             widget = self.optional_pages[name]["widget"]
             if widget is not None:
@@ -1471,7 +1552,7 @@ class Window(QMainWindow):
         QApplication.instance().exit(0)
 
     def all_terminals(self):
-        terminals = list(self.terminals.values())
+        terminals = [*self.terminals.values(), *self.closing_terminals]
         for name in ("canvas", "knowledge"):
             widget = self.optional_pages[name]["widget"]
             if widget is not None:
